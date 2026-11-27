@@ -14,13 +14,19 @@ table = [
 ]
 
 geodesic_distance(F, x, cayley([2, 3]), cayley([3, 4]))
+geodesic_distance_parametric(cayley, 2, [2, 3], [3, 4])
 
-println(rpad("s(p) -> s(q)", 28), rpad("lower", 18), rpad("length", 18), rpad("upper", 18), "time (s)")
+println(rpad("s(p) -> s(q)", 28), rpad("lower", 12), rpad("implicit", 16), rpad("time (s)", 10),
+        rpad("parametric", 16), rpad("time (s)", 10), "upper")
 for (sp, sq) in table
-    time = @elapsed geodesic = geodesic_distance(F, x, cayley(sp), cayley(sq))
+    time_implicit = @elapsed implicit = geodesic_distance(F, x, cayley(sp), cayley(sq))
+    time_param = @elapsed parametric = geodesic_distance_parametric(cayley, 2, sp, sq)
     lower = lower_bound(cayley(sp), cayley(sq))
     upper = upper_bound(cayley, sp, sq)
-    println(rpad("$sp -> $sq", 28), rpad(round(lower, digits = 6), 18), rpad(round(geodesic, digits = 10), 18),
-            rpad(round(upper, digits = 6), 18), round(time, digits = 3))
+    println(rpad("$sp -> $sq", 28), rpad(round(lower, digits = 6), 12),
+            rpad(round(implicit, digits = 10), 16), rpad(round(time_implicit, digits = 3), 10),
+            rpad(round(parametric, digits = 10), 16), rpad(round(time_param, digits = 3), 10),
+            round(upper, digits = 6))
 end
+
 

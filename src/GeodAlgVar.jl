@@ -1,3 +1,4 @@
+
 using Oscar
 using LinearAlgebra
 using OrdinaryDiffEq
@@ -8,174 +9,300 @@ import Oscar: lower_bound, upper_bound
 export geodesic_distance, geodesic_distance_parametric, geodesic_ring, geodesic_system, lower_bound, upper_bound
 export polynomial_ring, QQ
 
+
+#------- implicit case: X = V(F) -------#
+
 """
-    geodesic_distance(F, x, p, q; case = "real")
+    geodesic_distance(F, x, p, q; case = "real", metric = nothing)
 
-Computes the length of a geodesic from point `p` to point `q` on the real variety X = V(F), where
-F is a vector of polynomials in the variables x = [x1, ..., xn].
-
-The result is the length of the geodesic. It is not guaranteed to be the shortest one.
-The points `p` and `q` must be smooth points of X.
+Length of a geodesic from p to q on X = V(F). F is a vector of polynomials in the variables x
+of `R, x, ddx = geodesic_ring(n)`, with exactly codim X polynomials.
+metric is a vector of signs, e.g. [-1, 1, 1, 1, 1] for Minkowski space (default: all 1);
+then the result is the proper time.
+p and q must be smooth points of X. The geodesic is not necessarily the shortest one.
 """
-
-function geodesic_distance(F, x, p, q; case = "real")
+function geodesic_distance(F, x, p, q; case = "real", metric = nothing)
     n = length(x)
-    p, q = float.(p), float.(q)
-    lengths = Float64[]
+    p = float.(p)
+    q = float.(q)
+    if metric === nothing
+        metric = ones(Int, n)
+    end
 
-    formulas, _, _ = very_smart_rewriting(F, n; case = case)
+    if case == "projective"
+        p = p / norm(p)
+        q = q / norm(q)
+        targets = [q, -q]
+    else
+        targets = [q]
+    end
+
+    formulas = very_smart_rewriting(F, n; case = case, metric = metric)
     par = runge_kutta_data(formulas, n)
 
-    targets = [q]
-    if case == "projective"
-        p, q = p / norm(p), q / norm(q)
-        targets = [q, -q]
-    end
-
-    for qt in targets
-        v = shoot_by_hand(runge_kutta_data_rhs, p, qt, qt - p, par)
-        v === nothing || push!(lengths, norm(v))
-    end
-    isempty(lengths) && error("shooting did not converge")
-    return minimum(lengths)
-end
-
-
-
-function geodesic_distance_parametric(φ, d, sp, sq; η = nothing, steps = 50)
-    sp, sq = float.(sp), float.(sq)
-
-    formulas, Jφ, η = parametric_rewriting(φ, d; η = η)
-    par = runge_kutta_data(formulas, d)
-
-    v = shoot_by_hand(runge_kutta_data_rhs, sp, sq, sq - sp, par)    
-    if v === nothing                                                  
-        v = (sq - sp) / steps
-        for k in 1:steps
-            target = sp + k / steps * (sq - sp)
-            v = shoot_by_hand(runge_kutta_data_rhs, sp, target, v, par)
-            v === nothing && error("shooting did not converge at step $k")
-            k < steps && (v = v * (k + 1) / k)        
+    lengths = Float64[]
+    for target in targets
+        v = tangent_part(F, x, p, target - p; case = case)
+        v = shoot_by_hand(runge_kutta_data_rhs, p, target, v, par)
+        if v !== nothing
+            push!(lengths, metric_norm(v, metric))
         end
     end
 
-    u = vcat(sp, v)
-    J = [tofun(numerator(f), 2d)(u) / tofun(denominator(f), 2d)(u) for f in Jφ]
-    w = J * v                                       
-    return sqrt(abs(sum(η .* w .^ 2)))              
+    if isempty(lengths)
+        error("shooting did not converge")
+    end
+    return minimum(lengths)
 end
 
-function parametric_rewriting(φ, d; η = nothing)
-    S, v = polynomial_ring(QQ, vcat(["s$i" for i in 1:d], ["ds$i" for i in 1:d]))
-    K = fraction_field(S)
-    s, ds = v[1:d], v[d+1:2d]
-    f = φ(K.(s))
-    n = length(f)
-    η = η === nothing ? ones(Int, n) : η            
+"""
+    tangent_part(F, x, p, w; case = "real")
 
-    Jφ = [derivative(fi, sj) for fi in f, sj in s]
-    c = [sum(derivative(derivative(fi, s[j]), s[l]) * ds[j] * ds[l] for j in 1:d, l in 1:d) for fi in f]
-
-    g = [sum(η[k] * Jφ[k, i] * Jφ[k, j] for k in 1:n) for i in 1:d, j in 1:d]    
-    b = [-sum(η[k] * Jφ[k, i] * c[k] for k in 1:n) for i in 1:d]                
-    sol = Oscar.solve(matrix(K, g), matrix(K, d, 1, b); side = :right)
-
-    return [sol[i, 1] for i in 1:d], Jφ, η
+Projection of the vector w onto the tangent space of X at p.
+"""
+function tangent_part(F, x, p, w; case = "real")
+    n = length(x)
+    J = [tofun(derivative(f, xi), n)(p) for f in F, xi in x]
+    if case == "projective"
+        J = vcat(J, permutedims(p))
+    end
+    return w - J' * ((J * J') \ (J * w))
 end
 
+"""
+    geodesic_ring(n)
 
+Polynomial ring in x1, ..., xn, ddx1, ..., ddxn.
+"""
 function geodesic_ring(n::Int)
     R, v = polynomial_ring(QQ, vcat(["x$i" for i in 1:n], ["ddx$i" for i in 1:n]))
     return R, v[1:n], v[n+1:2n]
 end
 
-function geodesic_system(F, x, ddx, case)
-    J = [derivative(f, xi) for f in F, xi in x]
+"""
+    geodesic_system(F, x, ddx, case; metric = nothing)
+
+The polynomials F and the maximal minors of the matrix with rows ddx, x (if projective)
+and the normal vectors metric .* grad(f) for f in F.
+"""
+function geodesic_system(F, x, ddx, case; metric = nothing)
+    n = length(x)
+    if metric === nothing
+        metric = ones(Int, n)
+    end
+    J = [metric[j] * derivative(f, x[j]) for f in F, j in 1:n]
     if case == "projective"
         M = matrix(vcat(permutedims(ddx), permutedims(x), J))
     else
         M = matrix(vcat(permutedims(ddx), J))
     end
-    r = nrows(M)
-    eqs = filter(!iszero, minors(M, r))
-    return vcat(F, eqs)
+    minor_eqs = filter(!iszero, minors(M, nrows(M)))
+    return vcat(F, minor_eqs)
 end
 
-function very_smart_rewriting(F, n; case = "real")
+"""
+    very_smart_rewriting(F, n; case = "real", metric = nothing)
+
+Solves the minors and the second derivatives of F for ddx.
+Returns the formulas for ddx1, ..., ddxn in terms of x and dx.
+"""
+function very_smart_rewriting(F, n; case = "real", metric = nothing)
     S, v = polynomial_ring(QQ, vcat(["x$i" for i in 1:n], ["dx$i" for i in 1:n], ["ddx$i" for i in 1:n]))
     K = fraction_field(S)
-    x, dx, ddx = v[1:n], v[n+1:2n], v[2n+1:3n]
+    x = v[1:n]
+    dx = v[n+1:2n]
+    ddx = v[2n+1:3n]
+
     F = [hom(parent(f), S, vcat(x, ddx))(f) for f in F]
+    minor_eqs = geodesic_system(F, x, ddx, case; metric = metric)[length(F)+1:end]
 
-    G = case == "projective" ? vcat(F, sum(xi^2 for xi in x) - 1) : F
+    if case == "projective"
+        G = vcat(F, sum(x[i]^2 for i in 1:n) - 1)
+    else
+        G = F
+    end
+    second_derivatives = [sum(derivative(g, x[j]) * ddx[j] for j in 1:n) +
+                          sum(derivative(derivative(g, x[j]), x[l]) * dx[j] * dx[l] for j in 1:n, l in 1:n)
+                          for g in G]
 
-
-    minor_eqs = geodesic_system(F, x, ddx, case)[length(F)+1:end]
-    der_2_F = [sum(derivative(g, x[j]) * ddx[j] for j in 1:n) +
-               sum(derivative(derivative(g, x[j]), x[l]) * dx[j] * dx[l] for j in 1:n, l in 1:n) for g in G]
-    eqs = vcat(minor_eqs, der_2_F)
-
+    eqs = vcat(minor_eqs, second_derivatives)
     A = [derivative(e, d) for e in eqs, d in ddx]
-    b = [-(e - sum(A[i, j] * ddx[j] for j in 1:n)) for (i, e) in enumerate(eqs)]
+    b = [-(eqs[i] - sum(A[i, j] * ddx[j] for j in 1:n)) for i in 1:length(eqs)]
     sol = Oscar.solve(matrix(K, A), matrix(K, length(b), 1, K.(b)); side = :right)
 
-    return [sol[i, 1] for i in 1:n], x, dx
+    return [sol[i, 1] for i in 1:n]
 end
 
-# polynomial to function (for evaluation)
+
+#------- parametric case: X = image of param -------#
+
+"""
+    geodesic_distance_parametric(param, d, sp, sq; metric = nothing, steps = 50)
+
+Length of a geodesic from param(sp) to param(sq), where param: R^d -> R^n is a rational
+parametrisation. metric is a vector of signs, e.g. [-1, 1, 1, 1, 1] for Minkowski space
+(default: all 1); then the result is the proper time.
+First shoots directly at sq; if this fails, uses continuation in the given number of steps.
+"""
+function geodesic_distance_parametric(param, d, sp, sq; metric = nothing, steps = 50)
+    sp = float.(sp)
+    sq = float.(sq)
+    n = length(param(sp))
+    if metric === nothing
+        metric = ones(Int, n)
+    end
+
+    formulas, J = parametric_rewriting(param, d, metric)
+    par = runge_kutta_data(formulas, d)
+
+    v = shoot_by_hand(runge_kutta_data_rhs, sp, sq, sq - sp, par)
+    if v === nothing
+        v = (sq - sp) / steps
+        for k in 1:steps
+            target = sp + k / steps * (sq - sp)
+            v = shoot_by_hand(runge_kutta_data_rhs, sp, target, v, par)
+            if v === nothing
+                error("shooting did not converge at step $k")
+            end
+            if k < steps
+                v = v * (k + 1) / k
+            end
+        end
+    end
+
+    u = vcat(sp, v)
+    Jp = [tofun(numerator(f), 2d)(u) / tofun(denominator(f), 2d)(u) for f in J]
+    return metric_norm(Jp * v, metric)
+end
+
+"""
+    parametric_rewriting(param, d, metric)
+
+Solves (J^T M J) dds = -J^T M c for dds, where J is the Jacobian of param,
+c_k = ds^T Hess(param_k) ds and M = diag(metric). Returns the formulas and J.
+"""
+function parametric_rewriting(param, d, metric)
+    S, v = polynomial_ring(QQ, vcat(["s$i" for i in 1:d], ["ds$i" for i in 1:d]))
+    K = fraction_field(S)
+    s = v[1:d]
+    ds = v[d+1:2d]
+    f = param(K.(s))
+    n = length(f)
+
+    J = [derivative(f[k], s[i]) for k in 1:n, i in 1:d]
+    c = [sum(derivative(derivative(f[k], s[j]), s[l]) * ds[j] * ds[l] for j in 1:d, l in 1:d) for k in 1:n]
+
+    g = [sum(metric[k] * J[k, i] * J[k, j] for k in 1:n) for i in 1:d, j in 1:d]
+    b = [-sum(metric[k] * J[k, i] * c[k] for k in 1:n) for i in 1:d]
+    sol = Oscar.solve(matrix(K, g), matrix(K, d, 1, b); side = :right)
+
+    return [sol[i, 1] for i in 1:d], J
+end
+
+
+#------- shoot me please -------#
+
+"""
+    tofun(f, m)
+
+Turns a polynomial f in the first m variables into a Julia function.
+"""
 function tofun(f, m)
     cs = [Float64(c) for c in coefficients(f)]
-    es = [e[1:m] for e in exponents(f)]
-    all(all(iszero, e[m+1:end]) for e in exponents(f)) ||
-        error("formula still depends on ddx")
-    return u -> begin
-        s = 0.0
-        for (c, e) in zip(cs, es)
-            t = c
-            for j in 1:m
-                e[j] == 0 || (t *= u[j]^e[j])
-            end
-            s += t
+    es = collect(exponents(f))
+    for e in es
+        if any(e[m+1:end] .!= 0)
+            error("formula still depends on ddx")
         end
-        s
     end
+
+    function fun(u)
+        s = 0.0
+        for k in 1:length(cs)
+            t = cs[k]
+            e = es[k]
+            for j in 1:m
+                if e[j] != 0
+                    t = t * u[j]^e[j]
+                end
+            end
+            s = s + t
+        end
+        return s
+    end
+    return fun
 end
 
-function runge_kutta_data(ddx_formulas, n)
-    num = [tofun(numerator(f), 2n) for f in ddx_formulas]
-    den = [tofun(denominator(f), 2n) for f in ddx_formulas]
+"""
+    runge_kutta_data(formulas, n)
+
+Numerators and denominators of the formulas for ddx as Julia functions.
+"""
+function runge_kutta_data(formulas, n)
+    num = [tofun(numerator(f), 2n) for f in formulas]
+    den = [tofun(denominator(f), 2n) for f in formulas]
     return (num, den, n)
 end
 
+"""
+    runge_kutta_data_rhs(du, u, par, t)
 
+Right-hand side of the first-order system x' = v, v' = num / den, with u = (x, v).
+"""
 function runge_kutta_data_rhs(du, u, par, t)
     num, den, n = par
-    du[1:n] .= u[n+1:2n]
     for i in 1:n
+        du[i] = u[n+i]
         du[n+i] = num[i](u) / den[i](u)
     end
 end
 
-function endpoint(rhs!, p, v, par = nothing)
+"""
+    endpoint(rhs!, p, v, par)
+
+Solves the ODE with x(0) = p, x'(0) = v and returns x(1) (NaNs if the solver fails).
+"""
+function endpoint(rhs!, p, v, par)
     n = length(p)
     problem = ODEProblem(rhs!, vcat(p, v), (0.0, 1.0), par)
-    sol = with_logger(NullLogger()) do                                          
+    sol = with_logger(NullLogger()) do
         OrdinaryDiffEq.solve(problem, Vern9(); abstol = 1e-12, reltol = 1e-12)
     end
-    successful_retcode(sol) || return fill(NaN, n)
+    if !successful_retcode(sol)
+        return fill(NaN, n)
+    end
     return sol.u[end][1:n]
 end
 
+"""
+    shoot_by_hand(rhs!, p, q, v, par; h = 1e-6, maxiter = 20)
+
+Newton's method for the initial velocity v with x(0) = p, x(1) = q.
+Returns nothing if it does not converge.
+"""
 function shoot_by_hand(rhs!, p, q, v, par; h = 1e-6, maxiter = 20)
     n = length(v)
-    for _ in 1:maxiter
+    for iter in 1:maxiter
         X = endpoint(rhs!, p, v, par)
-        any(isnan, X) && return nothing
+        if any(isnan, X)
+            return nothing
+        end
+
         E = X - q
-        norm(E) < 1e-11 && return v
-        D = hcat([(endpoint(rhs!, p, v + h * e, par) - X) / h
-                  for e in eachcol(Matrix(1.0I, n, n))]...)
-        any(isnan, D) && return nothing
+        if norm(E) < 1e-11
+            return v
+        end
+
+        D = zeros(n, n)
+        for j in 1:n
+            w = copy(v)
+            w[j] = w[j] + h
+            D[:, j] = (endpoint(rhs!, p, w, par) - X) / h
+        end
+        if any(isnan, D)
+            return nothing
+        end
+
         v = v - D \ E
     end
     return nothing
